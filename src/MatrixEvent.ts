@@ -29,6 +29,8 @@ export interface MatrixMessageContent extends MatrixEventContent {
     | "m.audio"
     | "m.emote";
   "m.relates_to"?: {
+    rel_type?: string;
+    event_id?: string;
     "m.in_reply_to"?: {
       event_id: string;
     };
