@@ -9,9 +9,56 @@ import { BridgeConfigMessaging } from "../config/sections";
 const markdown = new MarkdownIt();
 const prefix = "uk.half-shot.matrix-hookshot.github.thread.";
 type Kind = "issues" | "discussions" | "pullRequests";
-export type ThreadOptions = Partial<
-  Record<Kind | "allowMatrixReplies", boolean>
->;
+export type ThreadOptions = Partial<Record<Kind, boolean>> & {
+  replyMode?: "automatic" | "explicit" | "disabled";
+  /** @deprecated Use replyMode. True retains the original explicit publishing behaviour. */
+  allowMatrixReplies?: boolean;
+};
+
+// Older clients include the quoted Matrix message in the plain-text body.
+// Never copy that fallback (which may contain Matrix-only text) to GitHub.
+function threadReplyBody(content: MatrixMessageContent): string {
+  const body = content.body;
+  if (!content["m.relates_to"]?.["m.in_reply_to"]) return body;
+  if (
+    !/^> (?:\* )?<@[^>]+>/.test(body) &&
+    !content.formatted_body?.includes("<mx-reply>")
+  )
+    return body;
+  const fallback = /^(?:>[^\n]*\r?\n)+\r?\n/.exec(body);
+  return fallback ? body.slice(fallback[0].length) : "";
+}
+
+export function githubCommentBody(
+  content: MatrixMessageContent,
+  options: ThreadOptions,
+  commandPrefix: string,
+): string | undefined {
+  const mode =
+    options.replyMode ?? (options.allowMatrixReplies ? "explicit" : "disabled");
+  if (
+    mode === "disabled" ||
+    content.msgtype !== "m.text" ||
+    typeof content.body !== "string"
+  )
+    return;
+  const text = threadReplyBody(content);
+  const publish = commandPrefix + "publish ";
+  if (text.startsWith(publish))
+    return text.slice(publish.length).trim() || undefined;
+
+  // Leave bot commands to their handlers. Preserve indentation in code examples.
+  const trimmed = text.trimStart();
+  if (
+    mode !== "automatic" ||
+    !trimmed ||
+    trimmed.startsWith("!") ||
+    trimmed.startsWith(commandPrefix) ||
+    trimmed.trimEnd() === commandPrefix.trim()
+  )
+    return;
+  return text;
+}
 
 interface Item {
   number: number;
@@ -253,7 +300,7 @@ export class GithubThreads {
       try {
         const octokit = await this.tokens.getOctokitForUser(event.sender);
         if (!octokit) {
-          await react("⚠️ Not logged into GitHub");
+          await react("⚠️ DM the bot: github login");
           return true;
         }
         const [owner, name] = repo.split("/");

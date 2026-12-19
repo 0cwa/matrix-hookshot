@@ -332,6 +332,152 @@ describe("GitHubRepoConnection", () => {
       expect(intent.sentEvents).toHaveLength(1);
     });
 
+    function setupReplies(replyMode: string, commandPrefix = "!gh") {
+      const createComment = vi
+        .fn()
+        .mockResolvedValue({ data: { node_id: comment.node_id } });
+      const getOctokitForUser = vi
+        .fn()
+        .mockResolvedValue({ issues: { createComment } });
+      const { connection, intent } = createConnection(
+        { threading: { ...threading, replyMode }, commandPrefix },
+        false,
+        { getOctokitForUser } as unknown as UserTokenStore,
+      );
+      const sendEvent = vi.fn();
+      Object.assign(intent.underlyingClient, { sendEvent });
+      return {
+        connection,
+        intent,
+        createComment,
+        getOctokitForUser,
+        sendEvent,
+      };
+    }
+
+    it("rejects unknown reply modes", () => {
+      expect(() => setupReplies("always")).toThrow(ValidatorApiError);
+    });
+
+    it("automatically publishes only the new text and suppresses retries and echoes", async () => {
+      const { connection, intent, createComment, getOctokitForUser } =
+        setupReplies("automatic");
+      await connection.onIssueCreated({ issue } as never);
+      const event = message(
+        "> <@bob:example.com> Private context\n> More context\n\nHere is my answer",
+      );
+      const reply = {
+        ...event,
+        content: {
+          ...event.content,
+          "m.relates_to": {
+            ...event.content["m.relates_to"],
+            "m.in_reply_to": { event_id: "$previous" },
+          },
+        },
+      };
+      await connection.onMessageEvent(reply, () => true);
+      await connection.onMessageEvent(reply, () => true);
+      expect(getOctokitForUser).toHaveBeenCalledExactlyOnceWith(event.sender);
+      expect(createComment).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          body: "Here is my answer",
+          issue_number: issue.number,
+        }),
+      );
+      await connection.onIssueCommentCreated({ issue, comment } as never);
+      expect(intent.sentEvents).toHaveLength(1);
+    });
+
+    it("ignores unrelated messages, edits, commands and senders without permission", async () => {
+      const { connection, getOctokitForUser } = setupReplies(
+        "automatic",
+        "bot",
+      );
+      await connection.onIssueCreated({ issue } as never);
+      const event = message("Ordinary text");
+      for (const content of [
+        { ...event.content, "m.relates_to": undefined },
+        {
+          ...event.content,
+          "m.relates_to": { rel_type: "m.replace", event_id: "event_0" },
+        },
+        { ...event.content, msgtype: "m.notice" as const },
+        message("unrelated", "$elsewhere").content,
+        message("!other command").content,
+        message("bot unknown").content,
+        message("   ").content,
+      ])
+        await connection.onMessageEvent({ ...event, content }, () => true);
+      await connection.onMessageEvent(event, () => false);
+      expect(getOctokitForUser).not.toHaveBeenCalled();
+    });
+
+    it.each(["disabled", "explicit", "automatic"])(
+      "honours %s over the legacy switch and recognises the configured prefix",
+      async (replyMode) => {
+        const { connection, createComment } = setupReplies(replyMode, "!repo");
+        await connection.onIssueCreated({ issue } as never);
+        await connection.onMessageEvent(message("ordinary"), () => true);
+        expect(createComment).toHaveBeenCalledTimes(
+          replyMode === "automatic" ? 1 : 0,
+        );
+        createComment.mockClear();
+        await connection.onMessageEvent(
+          { ...message("!repo publish intentional"), event_id: "$explicit" },
+          () => true,
+        );
+        if (replyMode === "disabled")
+          expect(createComment).not.toHaveBeenCalled();
+        else
+          expect(createComment).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ body: "intentional" }),
+          );
+      },
+    );
+
+    it("routes an automatic pull request reply to the matching repository only", async () => {
+      const { connection, intent, createComment } = setupReplies("automatic");
+      await connection.onPROpened({
+        pull_request: GITHUB_PULL_REQUEST,
+      } as never);
+      const other = createConnection({
+        repo: "another",
+        threading: { pullRequests: true, replyMode: "automatic" },
+      });
+      for (const [k, v] of intent.underlyingClient.roomAccountData)
+        other.intent.underlyingClient.roomAccountData.set(
+          k,
+          structuredClone(v),
+        );
+      const event = message("This looks good");
+      expect(await other.connection.onMessageEvent(event, () => true)).toBe(
+        false,
+      );
+      expect(await connection.onMessageEvent(event, () => true)).toBe(true);
+      expect(createComment).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          issue_number: GITHUB_PULL_REQUEST.number,
+          body: event.content.body,
+        }),
+      );
+    });
+
+    it("prompts unauthenticated users to log in without publishing", async () => {
+      const { connection, sendEvent, getOctokitForUser, createComment } =
+        setupReplies("automatic");
+      getOctokitForUser.mockResolvedValue(null);
+      await connection.onIssueCreated({ issue } as never);
+      await connection.onMessageEvent(message("Hello"), () => true);
+      expect(createComment).not.toHaveBeenCalled();
+      expect(sendEvent).toHaveBeenCalledWith(ROOM_ID, "m.reaction", {
+        "m.relates_to": expect.objectContaining({
+          event_id: "$local",
+          key: expect.stringContaining("github login"),
+        }),
+      });
+    });
+
     it("keeps Discussions and pull requests separate and posts to the Discussion node", async () => {
       const graphql = vi.fn().mockResolvedValue({
         addDiscussionComment: { comment: { id: "DC_2" } },
@@ -340,7 +486,13 @@ describe("GitHubRepoConnection", () => {
         getOctokitForUser: vi.fn().mockResolvedValue({ graphql }),
       } as unknown as UserTokenStore;
       const { connection, intent } = createConnection(
-        { threading },
+        {
+          threading: {
+            discussions: true,
+            pullRequests: true,
+            replyMode: "automatic",
+          },
+        },
         false,
         tokens,
       );
@@ -353,10 +505,7 @@ describe("GitHubRepoConnection", () => {
       expect(intent.sentEvents[3].content["m.relates_to"].event_id).toBe(
         "event_2",
       );
-      await connection.onMessageEvent(
-        message("!gh publish Answer"),
-        () => true,
-      );
+      await connection.onMessageEvent(message("Answer"), () => true);
       expect(graphql).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({

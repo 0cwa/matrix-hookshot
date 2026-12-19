@@ -74,7 +74,11 @@ import { BridgeConfigGitHub } from "../config/sections";
 import { getStringHeader } from "../util/axios";
 import { BridgeConfigMessaging } from "../config/sections";
 
-import { GithubThreads, ThreadOptions } from "../github/Threads";
+import {
+  GithubThreads,
+  ThreadOptions,
+  githubCommentBody,
+} from "../github/Threads";
 import { BridgePermissionLevel } from "../config/BridgePermissionLevel";
 
 const log = new Logger("GitHubRepoConnection");
@@ -232,6 +236,11 @@ const ConnectionStateSchema = {
         issues: { type: "boolean", nullable: true },
         discussions: { type: "boolean", nullable: true },
         pullRequests: { type: "boolean", nullable: true },
+        replyMode: {
+          type: "string",
+          enum: ["automatic", "explicit", "disabled"],
+          nullable: true,
+        },
         allowMatrixReplies: { type: "boolean", nullable: true },
       },
     },
@@ -889,27 +898,30 @@ export class GitHubRepoConnection
     reply?: RoomEvent<IJsonType>,
   ): Promise<boolean> {
     const relation = ev.content["m.relates_to"];
-    const publish = this.commandPrefix + "publish ";
+    const options = this.state.threading;
     if (
+      options &&
       relation?.rel_type === "m.thread" &&
-      relation.event_id &&
-      ev.content.msgtype === "m.text" &&
-      ev.content.body.startsWith(publish)
+      typeof relation.event_id === "string" &&
+      relation.event_id
     ) {
-      const comment = ev.content.body.slice(publish.length).trim();
-      if (
-        !this.state.threading?.allowMatrixReplies ||
-        !comment ||
-        !checkPermission("github", BridgePermissionLevel.commands)
-      )
-        return false;
-      return this.threads.publish(
-        this.fullName,
-        this.state.threading,
-        ev,
-        relation.event_id,
-        comment,
+      const comment = githubCommentBody(
+        ev.content,
+        options,
+        this.commandPrefix,
       );
+      if (
+        comment &&
+        checkPermission("github", BridgePermissionLevel.commands)
+      ) {
+        return this.threads.publish(
+          this.fullName,
+          options,
+          ev,
+          relation.event_id,
+          comment,
+        );
+      }
     }
     if (await super.onMessageEvent(ev, checkPermission)) {
       return true;
