@@ -75,7 +75,12 @@ import { BridgeConfigGitHub } from "../config/sections";
 import { getStringHeader } from "../util/axios";
 import { BridgeConfigMessaging } from "../config/sections";
 
-import { GithubThreads, ThreadOptions } from "../github/Threads";
+import {
+  GithubThreads,
+  ThreadOptions,
+  githubCommentBody,
+} from "../github/Threads";
+import { BridgePermissionLevel } from "../config/BridgePermissionLevel";
 
 const log = new Logger("GitHubRepoConnection");
 const md = new markdown();
@@ -232,6 +237,11 @@ const ConnectionStateSchema = {
         issues: { type: "boolean", nullable: true },
         discussions: { type: "boolean", nullable: true },
         pullRequests: { type: "boolean", nullable: true },
+        replyMode: {
+          type: "string",
+          enum: ["automatic", "explicit", "disabled"],
+          nullable: true,
+        },
       },
     },
     priority: {
@@ -764,6 +774,7 @@ export class GitHubRepoConnection
       storage,
       roomId,
       intent,
+      tokenStore,
       msgConfig,
       () => this.state.showUrlPreviews,
     );
@@ -904,6 +915,32 @@ export class GitHubRepoConnection
     checkPermission: PermissionCheckFn,
     reply?: RoomEvent<IJsonType>,
   ): Promise<boolean> {
+    const relation = ev.content["m.relates_to"];
+    const options = this.state.threading;
+    if (
+      options &&
+      relation?.rel_type === "m.thread" &&
+      typeof relation.event_id === "string" &&
+      relation.event_id
+    ) {
+      const comment = githubCommentBody(
+        ev.content,
+        options,
+        this.commandPrefix,
+      );
+      if (
+        comment &&
+        checkPermission("github", BridgePermissionLevel.commands)
+      ) {
+        return this.threads.publish(
+          this.fullName,
+          options,
+          ev,
+          relation.event_id,
+          comment,
+        );
+      }
+    }
     if (await super.onMessageEvent(ev, checkPermission)) {
       return true;
     }

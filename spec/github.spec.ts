@@ -1,5 +1,6 @@
 import { E2ESetupTestTimeout, E2ETestEnv } from "./util/e2e-test";
-import { describe, test, beforeAll, afterAll, expect } from "vitest";
+import { UserTokenStore } from "../src/tokens/UserTokenStore";
+import { describe, test, beforeAll, afterAll, expect, vi } from "vitest";
 
 import { createHmac, randomUUID } from "crypto";
 import {
@@ -14,13 +15,25 @@ import { waitFor } from "./util/helpers";
 describe("GitHub", () => {
   let testEnv: E2ETestEnv;
   let githubServer: Server;
+  const published: string[] = [];
   const webhooksPort = 9500 + E2ETestEnv.workerId;
   const githubPort = 9700 + E2ETestEnv.workerId;
 
   beforeAll(async () => {
     // Fake out enough of a GitHub API to get past startup. Later
     // tests might make more use of this.
-    githubServer = createServer((req, res) => {
+    githubServer = createServer(async (req, res) => {
+      if (
+        req.method === "POST" &&
+        req.url === "/api/v3/repos/my-org/outbound/issues/42/comments"
+      ) {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        published.push(JSON.parse(body).body);
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ node_id: "IC_outbound" }));
+        return;
+      }
       if (req.method === "GET" && req.url === "/api/v3/app") {
         res.writeHead(200, undefined, { "content-type": "application/json" });
         res.write(JSON.stringify({}));
@@ -235,6 +248,53 @@ describe("GitHub", () => {
       });
     },
   );
+
+  test("publishes only a reply in the matching issue thread", async () => {
+    const { user, testRoomId } = await connect("outbound", {
+      issues: true,
+      replyMode: "automatic",
+    });
+    const repo = { name: "outbound", owner: { login: "my-org" } };
+    const issue = {
+      number: 42,
+      node_id: "I_42",
+      title: "Publish here",
+      user: { login: "alice" },
+      html_url: "https://github.com/my-org/outbound/issues/42",
+    };
+    await webhook(
+      "issues",
+      JSON.stringify({ repository: repo, action: "opened", issue }),
+    );
+    const root = await user.waitForRoomEvent({
+      eventType: "m.room.message",
+      sender: testEnv.botMxid,
+      roomId: testRoomId,
+    });
+    const login = vi
+      .spyOn(UserTokenStore.prototype, "getGitHubToken")
+      .mockResolvedValue("test-user");
+    try {
+      await user.sendText(testRoomId, "Stay in Matrix");
+      const id = await user.sendMessage(testRoomId, {
+        msgtype: "m.text",
+        body: "Post to GitHub",
+        "m.relates_to": { rel_type: "m.thread", event_id: root.data.event_id },
+      });
+      const ack = await user.waitForRoomEvent({
+        eventType: "m.reaction",
+        sender: testEnv.botMxid,
+        roomId: testRoomId,
+      });
+      expect(ack.data.content["m.relates_to"]).toMatchObject({
+        key: "✅",
+        event_id: id,
+      });
+      expect(published).toEqual(["Post to GitHub"]);
+    } finally {
+      login.mockRestore();
+    }
+  });
 
   test("should redirect invalid oauth requests to oauth.html", async () => {
     // This simply tests that oauth requests do not end up being ignored.

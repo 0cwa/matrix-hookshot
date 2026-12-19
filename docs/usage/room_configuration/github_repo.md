@@ -78,7 +78,9 @@ the events marked as default below will be enabled. Otherwise, this is ignored.
 
 Connect the repository as above. Edit the existing
 `uk.half-shot.matrix-hookshot.github.repository` state event in that room,
-keeping its state key and other settings. For example:
+keeping its state key and other settings. This example is for a dedicated
+repository room where people expect their replies to reach GitHub.
+**Tell members before enabling automatic publishing.**
 
 ```json
 {
@@ -88,7 +90,8 @@ keeping its state key and other settings. For example:
   "threading": {
     "issues": true,
     "discussions": true,
-    "pullRequests": true
+    "pullRequests": true,
+    "replyMode": "automatic"
   }
 }
 ```
@@ -97,7 +100,7 @@ The three item types default to off. The example excludes unrelated release
 notifications. Enable Issues, Issue comment, Discussion and Discussion comment
 events in the GitHub App. For pull requests also subscribe to Pull request,
 Pull request review and Pull request review comment. Give the app read access
-to the enabled resources.
+to the enabled resources and write access where users need to publish.
 
 The first matching webhook creates a root with the title, author, status,
 labels and description. Long descriptions link to GitHub. Later edits update
@@ -108,7 +111,65 @@ chronologically in a single thread per item. Discussion delivery is controlled
 by `threading.discussions` independently of issue hooks and issue label filters.
 You do not need to configure a Discussion space.
 
-Replies in Matrix stay in the room.
+#### Choosing a reply mode
+
+Set `threading.replyMode` separately on each repository connection. All three
+modes keep incoming GitHub comments flowing into enabled threads. The setting
+controls which Matrix messages become GitHub comments.
+
+| Mode                 | What happens in a GitHub thread                                                 | When to use it                                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `automatic`          | An ordinary text reply posts immediately under the sender's GitHub account.     | Dedicated project rooms. No extra command, but a casual reply can reach everyone who can read the repository.     |
+| `explicit`           | Only `!gh publish Your comment here` posts. The bot removes the command prefix. | Rooms where people draft ideas or discuss sensitive details before sharing. Members have to remember the command. |
+| `disabled` (default) | All thread replies stay in Matrix, including `!gh publish`.                     | Notification rooms or local discussions. Members must visit GitHub to comment.                                    |
+
+For example, replying **I can reproduce this** in automatic mode has the same
+effect as sending **!gh publish I can reproduce this** in explicit mode.
+The publish command also works in automatic mode. Substitute the room's
+configured command prefix for `!gh` if needed.
+
+Changing modes affects future messages only.
+
+#### What leaves Matrix
+
+- Use the client's **thread** action. A timeline message, an ordinary reply
+  outside a thread or a message in an unrelated thread does not become a
+  GitHub comment. Hookshot checks the room, repository and thread root.
+- Automatic mode forwards text, including Markdown, links and code. It skips
+  notices, attachments, emotes, edits, blank messages and commands starting
+  with `!` or the connection's prefix. To post text beginning with `!`,
+  use `!gh publish !important`. Other bot commands still work independently.
+- Comments appear at the top level of the issue, pull request or Discussion.
+  Replying to a particular review or Discussion comment does not recreate
+  that nesting. **Editing or deleting a message in Matrix leaves the GitHub
+  comment intact.** Make corrections on GitHub.
+- GitHub visibility follows repository access. Even a private Matrix room can
+  publish to a public repository. In automatic mode, keep Matrix-only
+  conversation outside bridged threads. If a room mixes repositories with
+  different audiences, prefer explicit mode or separate rooms.
+
+Suggested topic for a dedicated room:
+
+> Replies in GitHub threads are posted to GitHub under your account.
+> For Matrix-only chat, use the main room timeline. To change a published
+> comment, edit it on GitHub.
+
+#### Signing in and confirming delivery
+
+The sender needs GitHub command permission in Hookshot and permission to
+comment on the GitHub item. To [sign in](../auth.html#github), send
+`github login` in a **direct message to the bridge bot** when OAuth is enabled.
+Check the account with `github status`. Hookshot uses the sender's credentials.
+It does not publish as a shared account when login is missing.
+
+A ✅ reaction confirms publication. A login prompt means the comment was
+not sent. Sign in, then send the message again. If the bot asks you to check
+GitHub before retrying, look at the item first to avoid a duplicate. Missing
+command permission can leave a reply in Matrix without a confirmation.
+
+Before opening the room to members, try a harmless reply in a test issue
+thread and another in the main timeline. In automatic mode only the thread
+reply should appear on GitHub, once, under your account.
 
 #### Persistence and retries
 
@@ -116,7 +177,8 @@ Hookshot stores thread roots and up to 256 recent delivery IDs per item in
 the configured bridge storage. The in-memory cache holds about 1,024 active
 items and resets on restart. Use Redis to keep mappings across bridge restarts.
 Redis entries expire after a year without activity. If the mapping is lost,
-the next matching webhook starts a new thread.
+the next matching webhook starts a new thread. Replies to the previous root
+will no longer publish to GitHub.
 
 Use one bridge process per room. Concurrent deliveries for an item are
 serialized within that process. A crash between an external write and saving

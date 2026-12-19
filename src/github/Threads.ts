@@ -2,11 +2,60 @@ import { Intent } from "matrix-bot-sdk";
 import type { IBridgeStorageProvider } from "../stores/StorageProvider";
 import { createHash } from "node:crypto";
 import MarkdownIt from "markdown-it";
+import { UserTokenStore } from "../tokens/UserTokenStore";
+import { GithubGraphQLClient } from "./GithubInstance";
+import { MatrixEvent, MatrixMessageContent } from "../MatrixEvent";
 import { BridgeConfigMessaging } from "../config/sections";
 
 const markdown = new MarkdownIt();
 type Kind = "issues" | "discussions" | "pullRequests";
-export type ThreadOptions = Partial<Record<Kind, boolean>>;
+export type ThreadOptions = Partial<Record<Kind, boolean>> & {
+  replyMode?: "automatic" | "explicit" | "disabled";
+};
+
+// Older clients include the quoted Matrix message in the plain-text body.
+// Never copy that fallback (which may contain Matrix-only text) to GitHub.
+function threadReplyBody(content: MatrixMessageContent): string {
+  const body = content.body;
+  if (!content["m.relates_to"]?.["m.in_reply_to"]) return body;
+  if (
+    !/^> (?:\* )?<@[^>]+>/.test(body) &&
+    !content.formatted_body?.includes("<mx-reply>")
+  )
+    return body;
+  const fallback = /^(?:>[^\n]*\r?\n)+\r?\n/.exec(body);
+  return fallback ? body.slice(fallback[0].length) : "";
+}
+
+export function githubCommentBody(
+  content: MatrixMessageContent,
+  options: ThreadOptions,
+  commandPrefix: string,
+): string | undefined {
+  const mode = options.replyMode ?? "disabled";
+  if (
+    mode === "disabled" ||
+    content.msgtype !== "m.text" ||
+    typeof content.body !== "string"
+  )
+    return;
+  const text = threadReplyBody(content);
+  const publish = commandPrefix + "publish ";
+  if (text.startsWith(publish))
+    return text.slice(publish.length).trim() || undefined;
+
+  // Leave bot commands to their handlers. Preserve indentation in code examples.
+  const trimmed = text.trimStart();
+  if (
+    mode !== "automatic" ||
+    !trimmed ||
+    trimmed.startsWith("!") ||
+    trimmed.startsWith(commandPrefix) ||
+    trimmed.trimEnd() === commandPrefix.trim()
+  )
+    return;
+  return text;
+}
 
 interface Item {
   number: number;
@@ -46,7 +95,7 @@ function threadKey(room: string, repo: string, kind: Kind, number: number) {
   return hash(JSON.stringify([room, repo, kind, number]));
 }
 
-// Serialize concurrent first deliveries for the same item, including across connection reloads.
+// Serialize both directions so an echoed webhook waits for the GitHub comment ID.
 const pending = new Map<string, Promise<unknown>>();
 async function serialize<T>(id: string, run: () => Promise<T>) {
   const task = (pending.get(id) ?? Promise.resolve()).then(run, run);
@@ -67,6 +116,7 @@ export class GithubThreads {
     private readonly storage: IBridgeStorageProvider,
     private readonly room: string,
     private readonly intent: Intent,
+    private readonly tokens: UserTokenStore,
     private readonly messaging: BridgeConfigMessaging,
     private readonly showUrlPreviews: () => boolean | undefined,
   ) {}
@@ -199,5 +249,66 @@ export class GithubThreads {
       },
       { allowUrlPreviews: this.showUrlPreviews() },
     );
+  }
+
+  public async publish(
+    repo: string,
+    options: ThreadOptions,
+    event: MatrixEvent<MatrixMessageContent>,
+    root: string,
+    body: string,
+  ) {
+    // A reply may be to another reply. Only the original root identifies the item.
+    const client = this.intent.underlyingClient;
+    const eventRoot = await client.getEvent(this.room, root);
+    if (eventRoot.sender !== this.intent.userId) return false;
+    const target = (eventRoot.content as Record<string, unknown>)[
+      "uk.half-shot.matrix-hookshot.github.thread"
+    ] as { repo: string; kind: Kind; number: number; node: string } | undefined;
+    if (!target || target.repo !== repo || !options[target.kind]) return false;
+    const id = threadKey(this.room, repo, target.kind, target.number);
+    return serialize(id, async () => {
+      const thread = await this.storage.getGitHubThread(id);
+      if (!thread || thread.root !== root) return false;
+      if (thread.recent.includes(event.event_id)) return true;
+      const react = (key: string) =>
+        client.sendEvent(this.room, "m.reaction", {
+          "m.relates_to": {
+            rel_type: "m.annotation",
+            event_id: event.event_id,
+            key,
+          },
+        });
+      try {
+        const octokit = await this.tokens.getOctokitForUser(event.sender);
+        if (!octokit) {
+          await react("⚠️ DM the bot: github login");
+          return true;
+        }
+        const [owner, name] = repo.split("/");
+        const node =
+          target.kind === "discussions"
+            ? await new GithubGraphQLClient(octokit).addDiscussionComment(
+                target.node,
+                body,
+              )
+            : (
+                await octokit.issues.createComment({
+                  owner,
+                  repo: name,
+                  issue_number: target.number,
+                  body,
+                })
+              ).data.node_id;
+        remember(thread, event.event_id, node);
+        thread.last = event.event_id;
+        await this.storage.setGitHubThread(id, thread);
+      } catch (error) {
+        await react("⚠️ Check GitHub before retrying");
+        throw error;
+      }
+      await react("✅");
+      return true;
+    });
   }
 }
