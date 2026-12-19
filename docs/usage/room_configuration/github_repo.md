@@ -87,13 +87,14 @@ keeping its state key and other settings. For example:
   "enableHooks": ["issue", "pull_request"],
   "threading": {
     "issues": true,
+    "discussions": true,
     "pullRequests": true
   }
 }
 ```
 
-Both item types default to off. The example excludes unrelated release
-notifications. Enable Issues and Issue comment
+The three item types default to off. The example excludes unrelated release
+notifications. Enable Issues, Issue comment, Discussion and Discussion comment
 events in the GitHub App. For pull requests also subscribe to Pull request,
 Pull request review and Pull request review comment. Give the app read access
 to the enabled resources.
@@ -102,7 +103,10 @@ The first matching webhook creates a root with the title, author, status,
 labels and description. Long descriptions link to GitHub. Later edits update
 the root. New comments appear inside the thread, split across messages if
 necessary. An existing item starts a thread on its next activity. Earlier
-comments are not imported. Review comments appear in the pull request thread.
+comments are not imported. Discussion replies and review comments appear
+chronologically in a single thread per item. Discussion delivery is controlled
+by `threading.discussions` independently of issue hooks and issue label filters.
+You do not need to configure a Discussion space.
 
 Replies in Matrix stay in the room.
 

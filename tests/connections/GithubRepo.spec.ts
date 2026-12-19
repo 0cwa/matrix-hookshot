@@ -180,6 +180,7 @@ describe("GitHubRepoConnection", () => {
   describe("repository threads", () => {
     const threading = {
       issues: true,
+      discussions: true,
       pullRequests: true,
     };
     const issue = {
@@ -224,6 +225,21 @@ describe("GitHubRepoConnection", () => {
         restarted.intent.sentEvents[1].content["m.relates_to"]["m.in_reply_to"]
           .event_id,
       ).toBe("event_1");
+    });
+
+    it("threads Discussion comments without a space and edits the original post", async () => {
+      const { connection, intent } = createConnection({ threading });
+      await connection.onDiscussion({ discussion: issue } as never);
+      await connection.onDiscussion({ discussion: issue, comment } as never);
+      await connection.onDiscussion({
+        discussion: { ...issue, title: "Updated" },
+      } as never);
+      expect(
+        intent.sentEvents.map((e) => e.content["m.relates_to"]?.rel_type),
+      ).toEqual([undefined, "m.thread", "m.replace"]);
+      expect(intent.sentEvents[2].content["m.new_content"].body).toContain(
+        "Updated",
+      );
     });
 
     it("keeps oversized Unicode comments in one thread without losing text", async () => {

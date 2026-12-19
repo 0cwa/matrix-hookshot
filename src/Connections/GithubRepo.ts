@@ -18,6 +18,8 @@ import {
 } from "./IConnection";
 import { GetConnectionsResponseItem } from "../widgets/Api";
 import {
+  DiscussionEvent,
+  DiscussionCommentCreatedEvent,
   IssuesOpenedEvent,
   IssuesReopenedEvent,
   IssuesEditedEvent,
@@ -228,6 +230,7 @@ const ConnectionStateSchema = {
       additionalProperties: false,
       properties: {
         issues: { type: "boolean", nullable: true },
+        discussions: { type: "boolean", nullable: true },
         pullRequests: { type: "boolean", nullable: true },
       },
     },
@@ -1148,6 +1151,19 @@ export class GitHubRepoConnection
 
   private get fullName() {
     return this.org + "/" + this.repo;
+  }
+
+  public async onDiscussion(
+    data: DiscussionEvent | DiscussionCommentCreatedEvent,
+  ) {
+    if (this.state.threading?.discussions) {
+      await this.threads.receive(
+        this.fullName,
+        "discussions",
+        data.discussion,
+        "comment" in data ? data.comment : undefined,
+      );
+    }
   }
 
   public async onIssueCreated(event: IssuesOpenedEvent) {

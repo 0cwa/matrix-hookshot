@@ -775,6 +775,30 @@ export class Bridge {
       (c, data) => c.onDiscussionCommentCreated(data),
     );
 
+    for (const event of [
+      "discussion.created",
+      "discussion.edited",
+      "discussion.closed",
+      "discussion.reopened",
+      "discussion.labeled",
+      "discussion.unlabeled",
+      "discussion_comment.created",
+    ]) {
+      this.bindHandlerToQueue<
+        | GitHubWebhookTypes.DiscussionEvent
+        | GitHubWebhookTypes.DiscussionCommentCreatedEvent,
+        GitHubRepoConnection
+      >(
+        "github." + event,
+        (data) =>
+          connManager.getConnectionsForGithubRepo(
+            data.repository.owner.login,
+            data.repository.name,
+          ),
+        (c, data) => c.onDiscussion(data),
+      );
+    }
+
     this.queue.on<GitHubWebhookTypes.DiscussionCreatedEvent>(
       "github.discussion.created",
       async ({ data }) => {
