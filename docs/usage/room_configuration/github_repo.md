@@ -73,3 +73,51 @@ the events marked as default below will be enabled. Otherwise, this is ignored.
   - workflow.run.timed_out
   - workflow.run.stale
   - workflow.run.action_required
+
+### One Matrix thread per GitHub item
+
+Connect the repository as above. Edit the existing
+`uk.half-shot.matrix-hookshot.github.repository` state event in that room,
+keeping its state key and other settings. For example:
+
+```json
+{
+  "org": "my",
+  "repo": "project",
+  "enableHooks": ["issue", "pull_request"],
+  "threading": {
+    "issues": true,
+    "discussions": true,
+    "pullRequests": true,
+    "allowMatrixReplies": true
+  }
+}
+```
+
+All four switches default to off. The example excludes unrelated release
+notifications. Enable Issues, Issue comment, Discussion and Discussion comment
+events in the GitHub App. For pull requests also subscribe to Pull request,
+Pull request review and Pull request review comment. Give the app read access
+to the enabled resources and write access where users need to publish.
+
+The first matching webhook creates a root with the title, author, status,
+labels and description. Long descriptions link to GitHub. Later edits update
+the root. New comments appear inside the thread, split across messages if
+necessary. An existing item starts a thread on its next activity. Earlier
+comments are not imported. Discussion replies and review comments appear
+chronologically in a single thread per item. Discussion delivery is controlled
+by `threading.discussions` independently of issue hooks and issue label filters.
+You do not need to configure a Discussion space.
+
+Ordinary replies stay in Matrix. To publish a comment, log in to GitHub through
+Hookshot and send `!gh publish Your comment here` **inside the thread**.
+Use the configured command prefix if it differs from `!gh`. The bridge requires
+GitHub command permission and uses your own GitHub identity. A ✅ reaction
+confirms publication. Replies become top-level comments on the GitHub item.
+Editing or deleting a Matrix message does not change a published comment.
+
+The bot keeps thread IDs and the latest 256 delivery identifiers per item in
+its private Matrix room account data. Keep the same bot account across
+restarts. Use one bridge process to handle events for each room. Concurrent
+deliveries are serialized within that process. A crash between an external
+write and saving the mapping can still result in a duplicate on retry.

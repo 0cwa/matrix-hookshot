@@ -410,6 +410,29 @@ export class Bridge {
       (c, data) => c.onIssueLabeled(data),
     );
 
+    for (const event of [
+      "pull_request.edited",
+      "pull_request.reopened",
+      "pull_request.labeled",
+      "pull_request.unlabeled",
+      "pull_request.converted_to_draft",
+      "pull_request_review_comment.created",
+    ]) {
+      this.bindHandlerToQueue<
+        | GitHubWebhookTypes.PullRequestEvent
+        | GitHubWebhookTypes.PullRequestReviewCommentCreatedEvent,
+        GitHubRepoConnection
+      >(
+        "github." + event,
+        (data) =>
+          connManager.getConnectionsForGithubRepo(
+            data.repository.owner.login,
+            data.repository.name,
+          ),
+        (c, data) => c.onPullRequestThreadUpdate(data),
+      );
+    }
+
     this.bindHandlerToQueue<
       GitHubWebhookTypes.PullRequestOpenedEvent,
       GitHubRepoConnection
@@ -751,6 +774,30 @@ export class Bridge {
         ),
       (c, data) => c.onDiscussionCommentCreated(data),
     );
+
+    for (const event of [
+      "discussion.created",
+      "discussion.edited",
+      "discussion.closed",
+      "discussion.reopened",
+      "discussion.labeled",
+      "discussion.unlabeled",
+      "discussion_comment.created",
+    ]) {
+      this.bindHandlerToQueue<
+        | GitHubWebhookTypes.DiscussionEvent
+        | GitHubWebhookTypes.DiscussionCommentCreatedEvent,
+        GitHubRepoConnection
+      >(
+        "github." + event,
+        (data) =>
+          connManager.getConnectionsForGithubRepo(
+            data.repository.owner.login,
+            data.repository.name,
+          ),
+        (c, data) => c.onDiscussion(data),
+      );
+    }
 
     this.queue.on<GitHubWebhookTypes.DiscussionCreatedEvent>(
       "github.discussion.created",

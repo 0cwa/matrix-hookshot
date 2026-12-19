@@ -56,6 +56,7 @@ const GITHUB_ISSUE_CREATED_PAYLOAD = {
 function createConnection(
   state: Record<string, unknown> = {},
   isExistingState = false,
+  tokens = {} as UserTokenStore,
 ) {
   const mq = createMessageQueue();
   mq.subscribe("*");
@@ -78,7 +79,7 @@ function createConnection(
       },
       isExistingState,
     ),
-    {} as UserTokenStore,
+    tokens,
     "state_key",
     githubInstance,
     // Default config always contains GitHub
@@ -170,6 +171,198 @@ describe("GitHubRepoConnection", () => {
           enabledHooks: ["not-real"],
         },
         true,
+      );
+    });
+  });
+
+  describe("repository threads", () => {
+    const threading = {
+      issues: true,
+      discussions: true,
+      pullRequests: true,
+      allowMatrixReplies: true,
+    };
+    const issue = {
+      ...GITHUB_ISSUE,
+      node_id: "I_1",
+      body: "Description",
+      state: "open",
+    };
+    const comment = {
+      body: "Full text ".repeat(50),
+      user: issue.user,
+      node_id: "C_1",
+      html_url: issue.html_url + "#comment",
+    };
+    const message = (body: string, root = "event_0") => ({
+      sender: "@alice:example.com",
+      event_id: "$local",
+      type: "m.room.message",
+      state_key: undefined,
+      origin_server_ts: 1,
+      content: {
+        body,
+        msgtype: "m.text" as const,
+        "m.relates_to": { rel_type: "m.thread", event_id: root },
+      },
+    });
+    it("creates a single root on concurrent first comments and resumes after restart", async () => {
+      const { connection, intent } = createConnection({ threading });
+      const payload = { issue, comment } as never;
+      await Promise.all([
+        connection.onIssueCommentCreated(payload),
+        connection.onIssueCommentCreated(payload),
+      ]);
+      expect(intent.sentEvents).toHaveLength(2);
+      expect(intent.sentEvents[0].content.body).toContain(issue.body);
+      expect(intent.sentEvents[1].content.body).toContain(comment.body);
+      expect(intent.sentEvents[1].content["m.relates_to"]).toMatchObject({
+        rel_type: "m.thread",
+        event_id: "event_0",
+      });
+      const restarted = createConnection({ threading });
+      for (const [k, v] of intent.underlyingClient.roomAccountData)
+        restarted.intent.underlyingClient.roomAccountData.set(
+          k,
+          structuredClone(v),
+        );
+      await restarted.connection.onIssueEdited({
+        issue: { ...issue, title: "New title" },
+      } as never);
+      expect(restarted.intent.sentEvents[0].content["m.relates_to"]).toEqual({
+        rel_type: "m.replace",
+        event_id: "event_0",
+      });
+      await restarted.connection.onIssueCommentCreated({
+        issue,
+        comment: { ...comment, node_id: "C_2" },
+      } as never);
+      expect(
+        restarted.intent.sentEvents[1].content["m.relates_to"]["m.in_reply_to"]
+          .event_id,
+      ).toBe("event_1");
+    });
+
+    it("keeps oversized Unicode comments in one thread without losing text", async () => {
+      const { connection, intent } = createConnection({ threading });
+      const body = "🦊".repeat(16000);
+      await connection.onIssueCommentCreated({
+        issue,
+        comment: { ...comment, body },
+      } as never);
+      const replies = intent.sentEvents.slice(1);
+      expect(replies.length).toBeGreaterThan(1);
+      for (const { content } of replies) {
+        expect(content["m.relates_to"].event_id).toBe("event_0");
+        expect(Buffer.byteLength(JSON.stringify(content))).toBeLessThan(60000);
+      }
+      expect(replies.map((e) => e.content.body.split("\n\n")[1]).join("")).toBe(
+        body,
+      );
+    });
+
+    it("does not recreate a root on a failed account data read", async () => {
+      const { connection, intent } = createConnection({ threading });
+      vi.spyOn(
+        intent.underlyingClient,
+        "getRoomAccountData",
+      ).mockRejectedValueOnce(new Error("offline"));
+      await expect(
+        connection.onIssueCreated({ issue } as never),
+      ).rejects.toThrow("offline");
+      intent.expectNoEvent();
+    });
+
+    it("respects label filters and leaves Matrix publishing disabled by default", async () => {
+      const { connection, intent } = createConnection({
+        threading: { issues: true },
+        excludingLabels: ["hidden"],
+      });
+      await connection.onIssueCommentCreated({
+        issue: { ...issue, labels: [{ name: "hidden" }] },
+        comment,
+      } as never);
+      intent.expectNoEvent();
+      await connection.onIssueCreated({ issue } as never);
+      expect(
+        await connection.onMessageEvent(
+          message("!gh publish disabled"),
+          () => true,
+        ),
+      ).toBe(false);
+      expect(intent.sentEvents).toHaveLength(1);
+    });
+
+    it("publishes only explicit, permitted comments and drops echoes", async () => {
+      const createComment = vi
+        .fn()
+        .mockResolvedValue({ data: { node_id: comment.node_id } });
+      const tokens = {
+        getOctokitForUser: vi
+          .fn()
+          .mockResolvedValue({ issues: { createComment } }),
+      } as unknown as UserTokenStore;
+      const { connection, intent } = createConnection(
+        { threading },
+        false,
+        tokens,
+      );
+      Object.assign(intent.underlyingClient, { sendEvent: vi.fn() });
+      await connection.onIssueCreated({ issue } as never);
+      await connection.onMessageEvent(message("private"), () => true);
+      await connection.onMessageEvent(
+        message("!gh publish denied"),
+        () => false,
+      );
+      await connection.onMessageEvent(
+        message("!gh publish unknown", "$other"),
+        () => true,
+      );
+      expect(createComment).not.toHaveBeenCalled();
+      const request = message("!gh publish Public reply");
+      await connection.onMessageEvent(request, () => true);
+      await connection.onMessageEvent(request, () => true);
+      expect(createComment).toHaveBeenCalledExactlyOnceWith({
+        owner: GITHUB_ORG_REPO.org,
+        repo: GITHUB_ORG_REPO.repo,
+        issue_number: issue.number,
+        body: "Public reply",
+      });
+      await connection.onIssueCommentCreated({ issue, comment } as never);
+      expect(intent.sentEvents).toHaveLength(1);
+    });
+
+    it("keeps Discussions and pull requests separate and posts to the Discussion node", async () => {
+      const graphql = vi.fn().mockResolvedValue({
+        addDiscussionComment: { comment: { id: "DC_2" } },
+      });
+      const tokens = {
+        getOctokitForUser: vi.fn().mockResolvedValue({ graphql }),
+      } as unknown as UserTokenStore;
+      const { connection, intent } = createConnection(
+        { threading },
+        false,
+        tokens,
+      );
+      Object.assign(intent.underlyingClient, { sendEvent: vi.fn() });
+      await connection.onDiscussion({ discussion: issue, comment } as never);
+      await connection.onIssueCommentCreated({
+        issue: { ...issue, pull_request: {} },
+        comment,
+      } as never);
+      expect(intent.sentEvents[3].content["m.relates_to"].event_id).toBe(
+        "event_2",
+      );
+      await connection.onMessageEvent(
+        message("!gh publish Answer"),
+        () => true,
+      );
+      expect(graphql).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({
+          discussionId: issue.node_id,
+          body: "Answer",
+        }),
       );
     });
   });

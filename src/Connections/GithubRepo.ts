@@ -17,10 +17,14 @@ import {
 } from "./IConnection";
 import { GetConnectionsResponseItem } from "../widgets/Api";
 import {
+  DiscussionEvent,
+  DiscussionCommentCreatedEvent,
   IssuesOpenedEvent,
   IssuesReopenedEvent,
   IssuesEditedEvent,
   PullRequestOpenedEvent,
+  PullRequestEvent,
+  PullRequestReviewCommentCreatedEvent,
   IssuesClosedEvent,
   PullRequestClosedEvent,
   PullRequestReadyForReviewEvent,
@@ -70,6 +74,9 @@ import { BridgeConfigGitHub } from "../config/sections";
 import { getStringHeader } from "../util/axios";
 import { BridgeConfigMessaging } from "../config/sections";
 
+import { GithubThreads, ThreadOptions } from "../github/Threads";
+import { BridgePermissionLevel } from "../config/BridgePermissionLevel";
+
 const log = new Logger("GitHubRepoConnection");
 const md = new markdown();
 
@@ -88,6 +95,7 @@ export interface GitHubRepoConnectionOptions extends IConnectionState {
    */
   ignoreHooks?: AllowedEventsNames[];
   enableHooks?: AllowedEventsNames[];
+  threading?: ThreadOptions;
   showIssueRoomLink?: boolean;
   prDiff?: {
     enabled: boolean;
@@ -216,6 +224,17 @@ const DefaultHooks: AllowedEventsNames[] = [
 const ConnectionStateSchema = {
   type: "object",
   properties: {
+    threading: {
+      type: "object",
+      nullable: true,
+      additionalProperties: false,
+      properties: {
+        issues: { type: "boolean", nullable: true },
+        discussions: { type: "boolean", nullable: true },
+        pullRequests: { type: "boolean", nullable: true },
+        allowMatrixReplies: { type: "boolean", nullable: true },
+      },
+    },
     priority: {
       type: "number",
       nullable: true,
@@ -691,6 +710,7 @@ export class GitHubRepoConnection
   static helpMessage: HelpFunction;
   static botCommands: BotCommands;
 
+  private readonly threads: GithubThreads;
   private readonly hookFilter: HookFilter<AllowedEventsNames>;
 
   public debounceOnIssueLabeled = new Map<
@@ -723,6 +743,13 @@ export class GitHubRepoConnection
       ["github"],
       "!gh",
       "github",
+    );
+    this.threads = new GithubThreads(
+      roomId,
+      intent,
+      tokenStore,
+      msgConfig,
+      () => this.state.showUrlPreviews,
     );
     this.hookFilter = new HookFilter(state.enableHooks);
     this.grantChecker = new GitHubGrantChecker(this.as, this.tokenStore);
@@ -861,6 +888,29 @@ export class GitHubRepoConnection
     checkPermission: PermissionCheckFn,
     reply?: RoomEvent<IJsonType>,
   ): Promise<boolean> {
+    const relation = ev.content["m.relates_to"];
+    const publish = this.commandPrefix + "publish ";
+    if (
+      relation?.rel_type === "m.thread" &&
+      relation.event_id &&
+      ev.content.msgtype === "m.text" &&
+      ev.content.body.startsWith(publish)
+    ) {
+      const comment = ev.content.body.slice(publish.length).trim();
+      if (
+        !this.state.threading?.allowMatrixReplies ||
+        !comment ||
+        !checkPermission("github", BridgePermissionLevel.commands)
+      )
+        return false;
+      return this.threads.publish(
+        this.fullName,
+        this.state.threading,
+        ev,
+        relation.event_id,
+        comment,
+      );
+    }
     if (await super.onMessageEvent(ev, checkPermission)) {
       return true;
     }
@@ -1106,6 +1156,23 @@ export class GitHubRepoConnection
     await this.sendEvent(`Workflow started.`);
   }
 
+  private get fullName() {
+    return this.org + "/" + this.repo;
+  }
+
+  public async onDiscussion(
+    data: DiscussionEvent | DiscussionCommentCreatedEvent,
+  ) {
+    if (this.state.threading?.discussions) {
+      await this.threads.receive(
+        this.fullName,
+        "discussions",
+        data.discussion,
+        "comment" in data ? data.comment : undefined,
+      );
+    }
+  }
+
   public async onIssueCreated(event: IssuesOpenedEvent) {
     if (
       this.hookFilter.shouldSkip("issue.created", "issue") ||
@@ -1113,6 +1180,8 @@ export class GitHubRepoConnection
     ) {
       return;
     }
+    if (this.state.threading?.issues)
+      return this.threads.receive(this.fullName, "issues", event.issue);
     log.info(
       `onIssueCreated ${this.roomId} ${this.org}/${this.repo} #${event.issue?.number}`,
     );
@@ -1175,13 +1244,22 @@ export class GitHubRepoConnection
   }
 
   public async onIssueCommentCreated(event: IssueCommentCreatedEvent) {
+    const kind = event.issue.pull_request ? "pullRequests" : "issues";
+    const threaded = this.state.threading?.[kind];
+    const parentHook = event.issue.pull_request ? "pull_request" : "issue";
     if (
-      this.hookFilter.shouldSkip("issue.comment.created", "issue.comment") ||
-      !this.matchesLabelFilter(event.issue)
-    ) {
+      !this.matchesLabelFilter(event.issue) ||
+      (this.hookFilter.shouldSkip("issue.comment.created", "issue.comment") &&
+        (!threaded || this.hookFilter.shouldSkip(parentHook)))
+    )
       return;
-    }
-
+    if (threaded)
+      return this.threads.receive(
+        this.fullName,
+        kind,
+        event.issue,
+        event.comment,
+      );
     const icon = "🗣";
     let message = emojify(
       `${icon} **${event.comment.user.login}** [commented](${event.issue.html_url}) on [${event.repository.full_name}#${event.issue.number}](${event.issue.html_url})  `,
@@ -1213,6 +1291,8 @@ export class GitHubRepoConnection
     ) {
       return;
     }
+    if (this.state.threading?.issues)
+      return this.threads.receive(this.fullName, "issues", event.issue);
     log.info(
       `onIssueStateChange ${this.roomId} ${this.org}/${this.repo} #${event.issue?.number}`,
     );
@@ -1281,6 +1361,8 @@ export class GitHubRepoConnection
     if (!event.issue) {
       throw Error("No issue content!");
     }
+    if (this.state.threading?.issues)
+      return this.threads.receive(this.fullName, "issues", event.issue);
     log.info(
       `onIssueEdited ${this.roomId} ${this.org}/${this.repo} #${event.issue.number}`,
     );
@@ -1295,6 +1377,14 @@ export class GitHubRepoConnection
   }
 
   public async onIssueLabeled(event: IssuesLabeledEvent) {
+    if (this.state.threading?.issues) {
+      if (
+        !this.hookFilter.shouldSkip("issue.labeled", "issue") &&
+        this.matchesLabelFilter(event.issue)
+      )
+        return this.threads.receive(this.fullName, "issues", event.issue);
+      return;
+    }
     if (
       this.hookFilter.shouldSkip("issue.labeled", "issue") ||
       !event.label ||
@@ -1376,13 +1466,38 @@ export class GitHubRepoConnection
     }
   }
 
-  public onIssueUnlabeled(data: IssuesUnlabeledEvent) {
+  public async onIssueUnlabeled(data: IssuesUnlabeledEvent) {
+    if (this.state.threading?.issues) {
+      if (
+        !this.hookFilter.shouldSkip("issue.labeled", "issue") &&
+        this.matchesLabelFilter(data.issue)
+      )
+        return this.threads.receive(this.fullName, "issues", data.issue);
+      return;
+    }
     log.info(
       `onIssueUnlabeled ${this.roomId} ${this.org}/${this.repo} #${data.issue.id} ${data.label?.name}`,
     );
     const existing = this.debounceOnIssueLabeled.get(data.issue.id);
     if (existing && data.label) {
       existing.labels.delete(data.label.name);
+    }
+  }
+
+  public async onPullRequestThreadUpdate(
+    event: PullRequestEvent | PullRequestReviewCommentCreatedEvent,
+  ) {
+    if (
+      this.state.threading?.pullRequests &&
+      !this.hookFilter.shouldSkip("pull_request") &&
+      this.matchesLabelFilter(event.pull_request)
+    ) {
+      return this.threads.receive(
+        this.fullName,
+        "pullRequests",
+        event.pull_request,
+        "comment" in event ? event.comment : undefined,
+      );
     }
   }
 
@@ -1393,6 +1508,12 @@ export class GitHubRepoConnection
     ) {
       return;
     }
+    if (this.state.threading?.pullRequests)
+      return this.threads.receive(
+        this.fullName,
+        "pullRequests",
+        event.pull_request,
+      );
     log.info(
       `onPROpened ${this.roomId} ${this.org}/${this.repo} #${event.pull_request.number}`,
     );
@@ -1466,6 +1587,12 @@ export class GitHubRepoConnection
     ) {
       return;
     }
+    if (this.state.threading?.pullRequests)
+      return this.threads.receive(
+        this.fullName,
+        "pullRequests",
+        event.pull_request,
+      );
     log.info(
       `onPRReadyForReview ${this.roomId} ${this.org}/${this.repo} #${event.pull_request.number}`,
     );
@@ -1495,6 +1622,13 @@ export class GitHubRepoConnection
     ) {
       return;
     }
+    if (this.state.threading?.pullRequests)
+      return this.threads.receive(
+        this.fullName,
+        "pullRequests",
+        event.pull_request,
+        event.review,
+      );
     log.info(
       `onPRReviewed ${this.roomId} ${this.org}/${this.repo} #${event.pull_request.number}`,
     );
@@ -1533,6 +1667,12 @@ export class GitHubRepoConnection
     ) {
       return;
     }
+    if (this.state.threading?.pullRequests)
+      return this.threads.receive(
+        this.fullName,
+        "pullRequests",
+        event.pull_request,
+      );
     log.info(
       `onPRClosed ${this.roomId} ${this.org}/${this.repo} #${event.pull_request.number}`,
     );
