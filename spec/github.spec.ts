@@ -185,45 +185,56 @@ describe("GitHub", () => {
     expect(await req.text()).toBe("OK");
   }
 
-  test("links GitHub comments to the original Matrix event", async () => {
-    const { user, testRoomId } = await connect("threaded", { issues: true });
-    const notice = () =>
-      user.waitForRoomEvent({
-        eventType: "m.room.message",
-        sender: testEnv.botMxid,
-        roomId: testRoomId,
+  test.each(["issues", "discussion"])(
+    "links %s comments to the original Matrix event",
+    async (kind) => {
+      const { user, testRoomId } = await connect("threaded", {
+        issues: true,
+        discussions: true,
       });
-    const repository = { name: "threaded", owner: { login: "my-org" } };
-    const issue = {
-      number: 42,
-      node_id: "I_42",
-      title: "A threaded issue",
-      user: { login: "alice" },
-      html_url: "https://github.com/my-org/threaded/issues/42",
-    };
-    await webhook(
-      "issues",
-      JSON.stringify({ action: "opened", repository, issue }),
-    );
-    const root = (await notice()).data;
-    expect(root.content.body).toContain(issue.title);
-    const comment = {
-      body: "This is a reply",
-      user: issue.user,
-      node_id: "IC_1",
-      html_url: issue.html_url + "#issuecomment-1",
-    };
-    await webhook(
-      "issue_comment",
-      JSON.stringify({ action: "created", repository, issue, comment }),
-    );
-    const reply = (await notice()).data;
-    expect(reply.content.body).toContain(comment.body);
-    expect(reply.content["m.relates_to"]).toMatchObject({
-      rel_type: "m.thread",
-      event_id: root.event_id,
-    });
-  });
+      const notice = () =>
+        user.waitForRoomEvent({
+          eventType: "m.room.message",
+          sender: testEnv.botMxid,
+          roomId: testRoomId,
+        });
+      const repository = { name: "threaded", owner: { login: "my-org" } };
+      const issue = {
+        number: 42,
+        node_id: "I_42",
+        title: "A threaded issue",
+        user: { login: "alice" },
+        html_url: "https://github.com/my-org/threaded/issues/42",
+      };
+      const item = kind === "issues" ? { issue } : { discussion: issue };
+      await webhook(
+        kind,
+        JSON.stringify({
+          action: kind === "issues" ? "opened" : "created",
+          repository,
+          ...item,
+        }),
+      );
+      const root = (await notice()).data;
+      expect(root.content.body).toContain(issue.title);
+      const comment = {
+        body: "This is a reply",
+        user: issue.user,
+        node_id: "IC_1",
+        html_url: issue.html_url + "#issuecomment-1",
+      };
+      await webhook(
+        kind === "issues" ? "issue_comment" : "discussion_comment",
+        JSON.stringify({ action: "created", repository, ...item, comment }),
+      );
+      const reply = (await notice()).data;
+      expect(reply.content.body).toContain(comment.body);
+      expect(reply.content["m.relates_to"]).toMatchObject({
+        rel_type: "m.thread",
+        event_id: root.event_id,
+      });
+    },
+  );
 
   test("should redirect invalid oauth requests to oauth.html", async () => {
     // This simply tests that oauth requests do not end up being ignored.

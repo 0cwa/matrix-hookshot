@@ -5,7 +5,7 @@ import MarkdownIt from "markdown-it";
 import { BridgeConfigMessaging } from "../config/sections";
 
 const markdown = new MarkdownIt();
-type Kind = "issues" | "pullRequests";
+type Kind = "issues" | "discussions" | "pullRequests";
 export type ThreadOptions = Partial<Record<Kind, boolean>>;
 
 interface Item {
@@ -87,6 +87,7 @@ export class GithubThreads {
       const status = item.merged ? "merged" : item.draft ? "draft" : item.state;
       const title = {
         issues: "Issue",
+        discussions: "Discussion",
         pullRequests: "Pull request",
       }[kind];
       const text = [
